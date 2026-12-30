@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Crashes Near Me - Columbus GA</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+body{margin:0;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;height:100dvh}
+header{padding:10px 16px;background:#14213d;color:#fff}
+h1{font-size:18px;margin:0 0 6px}
+header select,header input,header button{font:inherit;padding:5px;margin:2px 4px 2px 0}
+#banner{background:#ffd166;padding:6px 16px;font-weight:700}
+#map{flex:1;min-height:300px}
+#stats{padding:10px 16px;border-top:1px solid #ccc}
+</style>
+</head>
+<body>
+<header>
+  <h1>Where do crashes happen near you?</h1>
+  <input id="q" placeholder="Address or place" aria-label="Address or place"><button id="go">Search</button>
+  <select id="radius" aria-label="Radius"><option value="0.25">1/4 mile</option><option value="0.5" selected>1/2 mile</option><option value="1">1 mile</option></select>
+  <select id="year" aria-label="Year"><option value="">All years</option></select>
+  <label>Load CSV <input type="file" id="file" accept=".csv"></label>
+</header>
+<div id="banner" hidden></div>
+<div id="map"></div>
+<div id="stats">Search an address or tap the map.</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.heat/0.2.0/leaflet-heat.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const map = L.map('map').setView([32.49, -84.94], 12);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
+const heat = L.heatLayer([], {radius: 18, blur: 22}).addTo(map);
+let crashes = [], circle = null, center = null;
+
+function findColumn(names, tests) {
+  for (const t of tests) { const hit = names.find(n => t.test(n.trim())); if (hit) return hit; }
+  return null;
+}
+function severity(text) {
+  const s = String(text || '').toLowerCase();
+  if (/\(k\)|^k$|^fatal/.test(s)) return 'fatal';
+  if (/\(a\)|^a$|serious/.test(s)) return 'serious';
+  return 'other';
+}
+function parseRows(rows) {
+  const names = Object.keys(rows[0] || {});
+  const lat = findColumn(names, [/^latitude$/i, /^lat$/i, /latitude/i, /^y$/i]);
+  const lon = findColumn(names, [/^longitude$/i, /^(lon|lng|long)$/i, /longitude/i, /^x$/i]);
+  const date = findColumn(names, [/crash.*date/i, /^date/i, /year/i, /date/i]);
+  const sev = findColumn(names, [/kabco/i, /severity/i]);
+  if (!lat || !lon) throw new Error('No latitude/longitude columns found. Columns: ' + names.join(', '));
+  return rows.map(r => ({
+    lat: parseFloat(r[lat]), lon: parseFloat(r[lon]),
+    year: (String(r[date] || '').match(/(19|20)\d\d/) || [''])[0],
+    sev: sev ? severity(r[sev]) : null
+  })).filter(c => Math.abs(c.lat) > 1 && Math.abs(c.lon) > 1 && Math.abs(c.lat) <= 90 && Math.abs(c.lon) <= 180);
+}
+function miles(a, b, c, d) {
+  const r = Math.PI / 180;
+  const h = Math.sin((c - a) * r / 2) ** 2 + Math.cos(a * r) * Math.cos(c * r) * Math.sin((d - b) * r / 2) ** 2;
+  return 7917.6 * Math.asin(Math.sqrt(h));
+}
+function visible() { return crashes.filter(c => !$('year').value || c.year === $('year').value); }
+
+function draw() {
+  heat.setLatLngs(visible().map(c => [c.lat, c.lon, 0.6]));
+  summarize();
+}
+function summarize() {
+  if (!center) return;
+  const rad = +$('radius').value;
+  const near = visible().filter(c => miles(center.lat, center.lng, c.lat, c.lon) <= rad);
+  if (circle) circle.remove();
+  circle = L.circle(center, {radius: rad * 1609.34, color: '#14213d'}).addTo(map);
+  let text = `<b>${near.length.toLocaleString()} crashes</b> within ${rad} mi`;
+  if (crashes.some(c => c.sev)) {
+    text += ` &middot; ${near.filter(c => c.sev === 'fatal').length} fatal &middot; ${near.filter(c => c.sev === 'serious').length} serious injury`;
+  }
+  const byYear = {};
+  near.forEach(c => { if (c.year) byYear[c.year] = (byYear[c.year] || 0) + 1; });
+  text += '<br>' + Object.keys(byYear).sort().map(y => `${y}: ${byYear[y]}`).join(' | ');
+  $('stats').innerHTML = text;
+}
+function setData(data, note) {
+  crashes = data;
+  const years = [...new Set(data.map(c => c.year).filter(Boolean))].sort();
+  $('year').length = 1;
+  years.forEach(y => $('year').add(new Option(y, y)));
+  $('banner').textContent = note;
+  $('banner').hidden = !note;
+  if (data.length) map.fitBounds(data.map(c => [c.lat, c.lon]));
+  draw();
+}
+function loadCsv(source, onFail) {
+  Papa.parse(source, {header: true, skipEmptyLines: true, download: typeof source === 'string',
+    complete: res => {
+      try {
+        const data = parseRows(res.data);
+        if (!data.length) throw new Error('No rows with usable coordinates.');
+        setData(data, '');
+      } catch (e) { onFail(e); }
+    },
+    error: onFail});
+}
+function sample() {
+  const spots = [[32.461, -84.988], [32.510, -84.940], [32.478, -84.950], [32.538, -84.958], [32.425, -84.940]];
+  const out = [];
+  let seed = 7;
+  const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+  for (let i = 0; i < 1500; i++) {
+    const s = spots[Math.floor(rnd() * spots.length)], p = rnd();
+    out.push({lat: s[0] + (rnd() - 0.5) * 0.03, lon: s[1] + (rnd() - 0.5) * 0.03,
+      year: String(2021 + Math.floor(rnd() * 5)), sev: p < 0.01 ? 'fatal' : p < 0.05 ? 'serious' : 'other'});
+  }
+  return out;
+}
+map.on('click', e => { center = e.latlng; summarize(); });
+$('radius').onchange = summarize;
+$('year').onchange = draw;
+$('file').onchange = e => e.target.files[0] && loadCsv(e.target.files[0], err => alert(err.message));
+$('go').onclick = async () => {
+  const q = $('q').value.trim();
+  if (!q) return;
+  try {
+    const res = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(q + ', Georgia'));
+    const hit = (await res.json())[0];
+    if (!hit) { $('stats').textContent = 'Address not found.'; return; }
+    center = L.latLng(+hit.lat, +hit.lon);
+    map.setView(center, 15);
+    summarize();
+  } catch (e) { $('stats').textContent = 'Search failed. Tap the map instead.'; }
+};
+$('q').onkeydown = e => { if (e.key === 'Enter') $('go').click(); };
+loadCsv('crashes.csv', () => setData(sample(), 'SAMPLE DATA - these are not real crashes.'));
+</script>
+</body>
+</html>
